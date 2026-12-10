@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.db
+.pytest_cache/
+tools/sim_client/bin/
+tools/sim_client/.build/
+tools/sim_client/src/UnityGen.cs

@@ -52,3 +52,32 @@ decoded pushes).
   types cannot fully load under the patched System 2.0.5.0 facade
   (ReflectionTypeLoadException). Avoid `HashSet<T>`/`ISet<T>` and
   `INotifyPropertyChanged` in harness code — the facade lacks them.
+## Runner upgrades (2026-12-15)
+
+The tool can now test the full **ATG-PS** server directly and runs faster with
+better findings:
+
+- `run_sim_client.py --server-root PATH` (or env `ATG_SERVER_ROOT`) boots the
+  `server/` of another checkout (e.g. `../ATG-PS`) instead of the bundled
+  subset; scenario names resolve in this repo's scenarios then the server
+  root's scenarios. `--managed` / `MAN` and auto-detection locate the original
+  Managed DLLs (own or sibling ATG-PS checkout).
+- Batch mode: `--all [--jobs N] [--filter GLOB] [--scenario-dir DIR]` runs the
+  scenario library in parallel with per-run ephemeral ports and temporary
+  `ATG_DB_PATH` databases; `--report FILE` writes a JSON report; `--fail-fast`
+  stops launching after the first failure; `--list-scenarios` lists what is
+  discoverable. Single/multiple positional scenarios are accepted.
+- Exit codes: 0 all green, 1 scenario failure(s), 2 setup error (missing mono /
+  binary / server / unknown scenario, with close-match suggestions).
+- Server stdout goes to a temp file (no pipe-deadlock), startup poll is 20 ms,
+  and failures print the failed assertions plus the server log tail.
+- ScenarioRunner/SimClient: step headers + per-step timing, schema validation
+  (unknown keys/shapes fail loudly), failure summary block with step context,
+  nearest-name suggestions for typo'd rpc/push/request fields, JSON parse
+  errors with line:column, list-index path support, cached type/tag lookups,
+  decode-exception/timeout diagnostics with buffered pushes, adaptive waits
+  (spawn drain and play settle stop early instead of fixed 4 s / 2 s sleeps).
+- Verified: ATG-TT suite 12 tests; all 70 ATG-PS scenarios pass against the
+  full ATG-PS server through `--server-root ../ATG-PS --all --jobs 4`
+  (fixed `badge_flow.json`, which wrongly asserted `expect` on fire-and-forget
+  `equip_badge`/`unequip_badge`).

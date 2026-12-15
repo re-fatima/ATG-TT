@@ -80,6 +80,8 @@ using SprotoType;
 public class ScenarioRunner
 {
     static readonly Dictionary<string, string> vars = new Dictionary<string, string>();
+    static readonly Dictionary<string, Type> typeCache = new Dictionary<string, Type>();
+    static readonly Dictionary<string, int> tagCache = new Dictionary<string, int>();
     static double stepTimeout = 8.0;
 
     public static int FailCount() { return SimClient.failures; }
@@ -95,8 +97,7 @@ public class ScenarioRunner
         }
         catch (Exception e)
         {
-            Console.WriteLine("  [FAIL] cannot parse scenario " + jsonPath + ": " + e.Message);
-            SimClient.failures++;
+            SimClient.Check(false, "cannot parse scenario " + jsonPath + ": " + e.Message);
             return;
         }
 
@@ -104,16 +105,38 @@ public class ScenarioRunner
         Console.WriteLine("  scenario '" + name + "' from " + jsonPath);
         if (root.Has("timeout")) stepTimeout = root.Long("timeout");
 
+        // Static validation first: unknown keys / malformed step shapes fail
+        // loudly up front instead of being silently ignored.
+        ValidateScenario(root);
+
+        if (!(root.Get("steps") is JArr))
+        {
+            SimClient.Check(false, "scenario: 'steps' is missing or is not a JSON array");
+            return;
+        }
+        JArr steps = (JArr)root.Get("steps");
+
         if (!SimClient.Setup(host, port))
         {
             SimClient.Check(false, "connect (scenario " + name + ")");
             return;
         }
 
-        JArr steps = (JArr)root.Get("steps");
-        foreach (JNode stepJv in steps.Items)
+        DateTime runStart = DateTime.UtcNow;
+        double slowest = 0.0;
+        string slowestLabel = "";
+        int total = steps.Items.Count;
+        for (int si = 0; si < total; si++)
         {
-            var step = (JObj)stepJv;
+            if (!(steps.Items[si] is JObj))
+            {
+                SimClient.Check(false, "step " + (si + 1) + "/" + total + ": not a JSON object");
+                continue;
+            }
+            var step = (JObj)steps.Items[si];
+            SimClient.currentStep = "step " + (si + 1) + "/" + total;
+            Console.WriteLine("  -- step " + (si + 1) + "/" + total + ": " + StripNewlines(StepSummary(step)) + " --");
+            DateTime stepStart = DateTime.UtcNow;
             try
             {
                 if (step.Has("rpc")) DoRpc(step);
@@ -132,7 +155,12 @@ public class ScenarioRunner
                 if (e.InnerException != null)
                     Console.WriteLine("    inner: " + e.InnerException);
             }
+            double secs = (DateTime.UtcNow - stepStart).TotalSeconds;
+            if (secs > slowest) { slowest = secs; slowestLabel = SimClient.currentStep; }
         }
+        SimClient.currentStep = "";
+        Console.WriteLine("  -- scenario timing: " + F2((DateTime.UtcNow - runStart).TotalSeconds) +
+                          "s total, slowest " + slowestLabel + " (" + F2(slowest) + "s) --");
 
         // Full transcript of every push the server made, decoded by the real
         // client code — so a scenario author can see what actually arrived.
@@ -160,7 +188,9 @@ public class ScenarioRunner
             Type outer = FindType("SprotoType." + rpcName);
             if (protoType == null)
             {
-                SimClient.Check(false, "rpc " + rpcName + ": no Protocol type found");
+                string sug = SuggestProtocol(rpcName);
+                SimClient.Check(false, "rpc " + rpcName + ": no Protocol type found" +
+                    (sug.Length > 0 ? " — did you mean " + sug + "?" : ""));
                 return;
             }
             Type reqType = (outer != null) ? outer.GetNestedType("request") : null;
@@ -197,7 +227,7 @@ public class ScenarioRunner
                     return;
                 }
                 SendNet(protoType, req, null);
-                Pump(0.2);
+                Pump(0.05);
                 SimClient.Check(true, "rpc " + rpcName + " [" + tag + "] sent (fire-and-forget)");
                 return;
             }
@@ -210,6 +240,8 @@ public class ScenarioRunner
             SendNet(protoType, req, h);
 
             DateTime deadline = DateTime.UtcNow.AddSeconds(stepTimeout);
+            int decodeErrors = 0;
+            string decodeMsg = null;
             lock (gate)
             {
                 while (result == null)
@@ -218,19 +250,28 @@ public class ScenarioRunner
                     try { SimClient.NL.ProcessNet(); }
                     catch (Exception e)
                     {
-                        Console.WriteLine("  [rsp decode exception] " + e.GetType().Name + ": " + e.Message);
-                        if (e.InnerException != null)
-                            Console.WriteLine("        inner: " + e.InnerException.Message);
-                        SimClient.failures++;
+                        decodeErrors++;
+                        if (decodeMsg == null)
+                        {
+                            decodeMsg = e.GetType().Name + ": " + e.Message;
+                            Console.WriteLine("  [rsp decode exception] " + decodeMsg);
+                            if (e.InnerException != null)
+                                Console.WriteLine("        inner: " + e.InnerException.Message);
+                        }
                     }
                     TimeSpan rem = deadline - DateTime.UtcNow;
                     if (rem.TotalMilliseconds > 0)
-                        Monitor.Wait(gate, TimeSpan.FromMilliseconds(Math.Min(25, rem.TotalMilliseconds)));
+                        Monitor.Wait(gate, TimeSpan.FromMilliseconds(Math.Min(5, rem.TotalMilliseconds)));
                 }
             }
             if (result == null)
             {
-                SimClient.Check(false, "rpc " + rpcName + " [" + tag + "]: no response within " + stepTimeout + "s");
+                string detail = "";
+                if (decodeErrors > 0)
+                    detail += " (" + decodeErrors + " decode exception(s): " + decodeMsg + ")";
+                string obs = Observed();
+                if (obs.Length > 0) detail += " — buffered pushes: " + obs;
+                SimClient.Check(false, "rpc " + rpcName + " [" + tag + "]: no response within " + stepTimeout + "s" + detail);
                 return;
             }
             Type rspType = (outer != null) ? outer.GetNestedType("response") : null;
@@ -267,7 +308,7 @@ public class ScenarioRunner
                 SimClient.Check(false, "pump threw " + e.GetType().Name + ": " + e.Message);
                 return;
             }
-            Thread.Sleep(20);
+            Thread.Sleep(5);
         }
         SimClient.Check(true, "pumped " + seconds + "s");
     }
@@ -303,7 +344,8 @@ public class ScenarioRunner
             else
             {
                 tags[i] = -1;
-                SimClient.Check(false, "push " + tagName + ": no Protocol type found");
+                SimClient.Check(false, "push " + tagName + ": no Protocol type found" +
+                    (SuggestProtocol(tagName).Length > 0 ? " — did you mean " + SuggestProtocol(tagName) + "?" : ""));
             }
         }
 
@@ -325,7 +367,6 @@ public class ScenarioRunner
         // facade, so use a plain list for claimed indices.
         var claimed = new List<int>();           // pushObjs indices consumed here
         DateTime deadline = DateTime.UtcNow.AddSeconds(dur);
-        Pump(0.2);
         while (DateTime.UtcNow < deadline)
         {
             lock (SimClient.pushLock)
@@ -353,13 +394,12 @@ public class ScenarioRunner
             try { SimClient.NL.ProcessNet(); }
             catch (Exception e)
             {
-                Console.WriteLine("    [FAIL wait_pushes decode exception] " +
+                SimClient.Check(false, "wait_pushes decode exception " +
                                   e.GetType().Name + ": " + e.Message);
                 if (e.InnerException != null)
                     Console.WriteLine("        inner: " + e.InnerException.Message);
-                SimClient.failures++;
             }
-            Thread.Sleep(20);
+            Thread.Sleep(5);
         }
 
         // Remove the claimed pushes (in reverse so indices stay valid).
@@ -629,7 +669,9 @@ public class ScenarioRunner
             PropertyInfo p = t.GetProperty(kv.Key);
             if (p == null)
             {
-                SimClient.Check(false, "no field '" + kv.Key + "' on " + t.Name);
+                string sug = SuggestMember(t, kv.Key);
+                SimClient.Check(false, "no field '" + kv.Key + "' on " + PrettyTypeName(t) +
+                    (sug.Length > 0 ? " (did you mean '" + sug + "'?)" : ""));
                 continue;
             }
             try
@@ -728,6 +770,28 @@ public class ScenarioRunner
                 if (long.TryParse(part, out k) && d.Contains(k)) { o = d[k]; continue; }
                 return new PathResult { Found = false, Value = null };
             }
+            int idx;
+            if (int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out idx) &&
+                !(o is string))
+            {
+                if (o is IList ilist)
+                {
+                    if (idx >= 0 && idx < ilist.Count) { o = ilist[idx]; continue; }
+                    return new PathResult { Found = false, Value = null };
+                }
+                if (o is IEnumerable ien)
+                {
+                    int n = 0;
+                    bool got = false;
+                    foreach (object e in ien)
+                    {
+                        if (n == idx) { o = e; got = true; break; }
+                        n++;
+                    }
+                    if (got) continue;
+                    return new PathResult { Found = false, Value = null };
+                }
+            }
             Type ot = o.GetType();
             PropertyInfo pi = ot.GetProperty(part);
             if (pi != null) { o = pi.GetValue(o, null); continue; }
@@ -740,6 +804,14 @@ public class ScenarioRunner
 
     static Type FindType(string fullName)
     {
+        // Cache lookups: a scenario calls FindType several times per RPC step,
+        // and each miss otherwise scans every type of every loaded assembly.
+        lock (typeCache)
+        {
+            Type cached;
+            if (typeCache.TryGetValue(fullName, out cached)) return cached;
+        }
+        Type found = null;
         foreach (Assembly a in AppDomain.CurrentDomain.GetAssemblies())
         {
             Type[] types;
@@ -754,18 +826,203 @@ public class ScenarioRunner
                 types = ex.Types;
             }
             foreach (Type t in types)
-                if (t != null && t.FullName == fullName) return t;
+                if (t != null && t.FullName == fullName) { found = t; break; }
+            if (found != null) break;
         }
-        return null;
+        lock (typeCache) typeCache[fullName] = found;
+        return found;
     }
 
     static bool TryTagForName(string name, out int tag)
     {
-        tag = 0;
+        lock (tagCache)
+        {
+            int cached;
+            if (tagCache.TryGetValue(name, out cached)) { tag = cached; return cached >= 0; }
+        }
         Type t = FindType("Protocol+" + name);
-        if (t == null) return false;
-        tag = SimClient.Proto[t];
-        return true;
+        int val = -1;
+        if (t != null)
+        {
+            try { val = SimClient.Proto[t]; }
+            catch (Exception) { val = -1; }
+        }
+        lock (tagCache) tagCache[name] = val;
+        tag = val;
+        return val >= 0;
+    }
+
+    // --- scenario validation, labels and typo suggestions --------------------
+
+    static string F2(double v) { return v.ToString("0.00", CultureInfo.InvariantCulture); }
+
+    static string StripNewlines(string s)
+    {
+        return (s ?? "").Replace("\r", " ").Replace("\n", " ");
+    }
+
+    static readonly string[] TopKeys = { "name", "timeout", "steps", "description", "env", "note" };
+    static readonly string[] StepKeys = { "rpc", "request", "expect", "save", "mode", "pump", "drain", "wait_pushes", "duration", "see", "note" };
+    static readonly string[] SeeKeys = { "tag", "expect", "save", "note" };
+
+    static bool KeyAllowed(string k, string[] allowed)
+    {
+        for (int i = 0; i < allowed.Length; i++) if (allowed[i] == k) return true;
+        return false;
+    }
+
+    static void ValidateScenario(JObj root)
+    {
+        foreach (KeyValuePair<string, JNode> kv in root.Items)
+            if (!KeyAllowed(kv.Key, TopKeys))
+                SimClient.Check(false, "scenario: unknown top-level key '" + kv.Key +
+                    "' (allowed: " + string.Join(", ", TopKeys) + ")");
+
+        if (!(root.Get("steps") is JArr)) return;
+        JArr steps = (JArr)root.Get("steps");
+        for (int i = 0; i < steps.Items.Count; i++)
+        {
+            string where = "step " + (i + 1);
+            if (!(steps.Items[i] is JObj))
+            {
+                SimClient.Check(false, where + ": must be a JSON object");
+                continue;
+            }
+            JObj step = (JObj)steps.Items[i];
+            foreach (KeyValuePair<string, JNode> kv in step.Items)
+                if (!KeyAllowed(kv.Key, StepKeys))
+                    SimClient.Check(false, where + ": unknown key '" + kv.Key +
+                        "' (allowed: " + string.Join(", ", StepKeys) + ")");
+            bool hasAction = step.Has("rpc") || step.Has("pump") || step.Has("drain") ||
+                             step.Has("wait_pushes") || step.Has("see");
+            if (!hasAction)
+                SimClient.Check(false, where + ": no action (need rpc, pump, drain, wait_pushes or see)");
+            if (step.Has("rpc") && !(step.Get("rpc") is JVal))
+                SimClient.Check(false, where + ": 'rpc' must be a string");
+            if (step.Has("request") && !(step.Get("request") is JObj))
+                SimClient.Check(false, where + ": 'request' must be a JSON object");
+            if (step.Has("expect") && !(step.Get("expect") is JObj))
+                SimClient.Check(false, where + ": 'expect' must be a JSON object");
+            if (step.Has("save") && !(step.Get("save") is JArr) && !(step.Get("save") is JObj))
+                SimClient.Check(false, where + ": 'save' must be an object or an array of objects");
+            if (step.Has("see"))
+            {
+                JNode see = step.Get("see");
+                var entries = new List<JNode>();
+                if (see is JArr) entries.AddRange(((JArr)see).Items);
+                else if (see is JObj) entries.Add(see);
+                else SimClient.Check(false, where + ": 'see' must be an array of {tag: ...} objects");
+                for (int k = 0; k < entries.Count; k++)
+                {
+                    string sw = where + " see[" + k + "]";
+                    if (!(entries[k] is JObj))
+                    {
+                        SimClient.Check(false, sw + ": must be a JSON object");
+                        continue;
+                    }
+                    JObj so = (JObj)entries[k];
+                    foreach (KeyValuePair<string, JNode> kv in so.Items)
+                        if (!KeyAllowed(kv.Key, SeeKeys))
+                            SimClient.Check(false, sw + ": unknown key '" + kv.Key +
+                                "' (allowed: " + string.Join(", ", SeeKeys) + ")");
+                    if (!so.Has("tag") || !(so.Get("tag") is JVal))
+                        SimClient.Check(false, sw + ": missing string 'tag'");
+                    if (so.Has("expect") && !(so.Get("expect") is JObj))
+                        SimClient.Check(false, sw + ": 'expect' must be a JSON object");
+                }
+            }
+        }
+    }
+
+    static string StepSummary(JObj step)
+    {
+        if (step.Has("rpc"))
+            return "rpc " + step.Str("rpc") +
+                   (step.Has("mode") ? " (mode " + step.Str("mode") + ")" : "");
+        if (step.Has("pump")) return "pump " + step.Double("pump") + "s";
+        if (step.Has("drain")) return "drain";
+        if (step.Has("wait_pushes") || step.Has("see"))
+        {
+            double d = step.Has("wait_pushes") ? step.Double("wait_pushes")
+                       : step.Has("duration") ? step.Double("duration") : 4.0;
+            var names = new List<string>();
+            JNode see = step.Get("see");
+            if (see is JArr) foreach (JNode v in ((JArr)see).Items) names.Add(((JObj)v).Str("tag"));
+            else if (see is JObj) names.Add(((JObj)see).Str("tag"));
+            return "wait_pushes " + d + "s see=[" + string.Join(", ", names.ToArray()) + "]";
+        }
+        return "unknown";
+    }
+
+    static List<string> AllProtocolNames()
+    {
+        var names = new List<string>();
+        Type proto = FindType("Protocol");
+        if (proto == null) return names;
+        foreach (Type t in proto.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+            if (t.Name.Length > 0 && t.Name[0] != '<') names.Add(t.Name);
+        return names;
+    }
+
+    // Nearest protocol names for a typo'd rpc/push name (edit distance <= 2 or
+    // a substring match). Returns "'a' / 'b'" or "".
+    static string SuggestProtocol(string name)
+    {
+        var cands = AllProtocolNames();
+        var hits = new List<string>();
+        foreach (string c in cands)
+        {
+            if (c == name) continue;
+            bool sub = name.Length >= 3 &&
+                (c.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 name.IndexOf(c, StringComparison.OrdinalIgnoreCase) >= 0);
+            if (EditDistance(c.ToLowerInvariant(), name.ToLowerInvariant()) <= 2 || sub)
+                hits.Add(c);
+        }
+        hits.Sort(delegate (string a, string b) { return a.Length.CompareTo(b.Length); });
+        if (hits.Count == 0) return "";
+        var top = new List<string>();
+        for (int i = 0; i < hits.Count && i < 3; i++) top.Add("'" + hits[i] + "'");
+        return string.Join(" / ", top.ToArray());
+    }
+
+    static string SuggestMember(Type t, string name)
+    {
+        PropertyInfo[] props = t.GetProperties(BindingFlags.Public | BindingFlags.Instance);
+        string best = null;
+        int bestD = 4;
+        foreach (PropertyInfo p in props)
+        {
+            if (p.GetIndexParameters().Length > 0) continue;
+            if (string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)) return p.Name;
+            int d = EditDistance(p.Name.ToLowerInvariant(), name.ToLowerInvariant());
+            if (d < bestD) { bestD = d; best = p.Name; }
+        }
+        return best ?? "";
+    }
+
+    static int EditDistance(string a, string b)
+    {
+        int n = a.Length, m = b.Length;
+        if (n == 0) return m;
+        if (m == 0) return n;
+        int[] prev = new int[m + 1];
+        int[] cur = new int[m + 1];
+        for (int j = 0; j <= m; j++) prev[j] = j;
+        for (int i = 1; i <= n; i++)
+        {
+            cur[0] = i;
+            for (int j = 1; j <= m; j++)
+            {
+                int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                int v = prev[j - 1] + cost;
+                if (prev[j] + 1 < v) v = prev[j] + 1;
+                if (cur[j - 1] + 1 < v) v = cur[j - 1] + 1;
+                cur[j] = v;
+            }
+            int[] tmp = prev; prev = cur; cur = tmp;
+        }
+        return prev[m];
     }
 
     static object Literal(JNode v, string context)
@@ -890,7 +1147,14 @@ public class ScenarioRunner
 
     static string TypeLabel(object o)
     {
-        return o == null ? "<null>" : o.GetType().Name;
+        return o == null ? "<null>" : PrettyTypeName(o.GetType());
+    }
+
+    static string PrettyTypeName(Type t)
+    {
+        if (t == null) return "<null>";
+        if (t.DeclaringType != null) return t.DeclaringType.Name + "." + t.Name;
+        return t.Name;
     }
 
     static void Pump(double seconds)
@@ -900,7 +1164,7 @@ public class ScenarioRunner
         {
             try { SimClient.NL.ProcessNet(); }
             catch (Exception) { }
-            Thread.Sleep(20);
+            Thread.Sleep(5);
         }
     }
 
@@ -1019,7 +1283,7 @@ public class ScenarioRunner
                 SkipWs();
                 char c = Next();
                 if (c == '}') break;
-                if (c != ',') throw new Exception("expected ',' or '}' at " + i);
+                if (c != ',') throw Err("expected ',' or '}'");
             }
             return o;
         }
@@ -1036,7 +1300,7 @@ public class ScenarioRunner
                 SkipWs();
                 char c = Next();
                 if (c == ']') break;
-                if (c != ',') throw new Exception("expected ',' or ']' at " + i);
+                if (c != ',') throw Err("expected ',' or ']'");
             }
             return a;
         }
@@ -1071,7 +1335,7 @@ public class ScenarioRunner
                 }
                 else sb.Append(c);
             }
-            throw new Exception("unterminated string");
+            throw Err("unterminated string");
         }
 
         double ParseNumber()
@@ -1080,10 +1344,18 @@ public class ScenarioRunner
             while (i < s.Length && (char.IsDigit(s[i]) || s[i] == '-' || s[i] == '+' ||
                    s[i] == '.' || s[i] == 'e' || s[i] == 'E')) i++;
             string tok = s.Substring(start, i - start);
-            long l;
-            if (long.TryParse(tok, NumberStyles.Integer, CultureInfo.InvariantCulture, out l))
-                return l;
-            return double.Parse(tok, NumberStyles.Float, CultureInfo.InvariantCulture);
+            if (tok.Length == 0)
+            {
+                if (start >= s.Length) throw Err("unexpected end of file");
+                throw Err("unexpected character '" + s[start] + "'");
+            }
+            long parsed;
+            if (long.TryParse(tok, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                return parsed;
+            double d;
+            if (!double.TryParse(tok, NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+                throw Err("invalid number '" + tok + "'");
+            return d;
         }
 
         bool ParseBool()
@@ -1094,13 +1366,32 @@ public class ScenarioRunner
 
         void Expect(string token)
         {
-            if (!s.Substring(i).StartsWith(token))
-                throw new Exception("expected '" + token + "' at " + i);
+            if (i + token.Length > s.Length ||
+                string.CompareOrdinal(s, i, token, 0, token.Length) != 0)
+                throw Err("expected '" + token + "'");
             i += token.Length;
         }
 
+        // Parser error with line:column so a broken scenario file is easy to fix.
+        Exception Err(string msg)
+        {
+            int line = 1, col = 1;
+            int lim = Math.Min(i, s.Length);
+            for (int k = 0; k < lim; k++)
+            {
+                if (s[k] == '\n') { line++; col = 1; }
+                else if (s[k] != '\r') col++;
+            }
+            return new Exception(msg + " at line " + line + ", column " + col +
+                                 " (offset " + i + ")");
+        }
+
         char Peek() { return i < s.Length ? s[i] : '\0'; }
-        char Next() { return s[i++]; }
+        char Next()
+        {
+            if (i >= s.Length) throw Err("unexpected end of file");
+            return s[i++];
+        }
         void SkipWs()
         {
             while (i < s.Length && char.IsWhiteSpace(s[i])) i++;

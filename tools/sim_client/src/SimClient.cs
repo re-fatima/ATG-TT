@@ -40,6 +40,9 @@ public class SimClient
     internal static int failures = 0;
     internal static double timeoutS = 8.0;
     internal static readonly List<object[]> pushObjs = new List<object[]>();
+    internal static readonly List<string> failLog = new List<string>();
+    internal static readonly object failLock = new object();
+    internal static string currentStep = "";
 
     // ------------------------------------------------------------------
     public static void Main(string[] args)
@@ -103,6 +106,17 @@ public class SimClient
         {
             Console.WriteLine("  [FAIL] phase error: " + e.Message);
             failures++;
+            lock (failLock) failLog.Add(e.Message);
+        }
+        catch (Exception e)
+        {
+            // Never exit with a bare Mono stack trace and no summary: report the
+            // harness error as a FAIL so the run is machine-readable.
+            Console.WriteLine("  [FAIL] harness error: " + e.GetType().Name + ": " + e.Message);
+            if (e.InnerException != null)
+                Console.WriteLine("    inner: " + e.InnerException);
+            failures++;
+            lock (failLock) failLog.Add("harness error: " + e.Message);
         }
         finally
         {
@@ -111,6 +125,14 @@ public class SimClient
             Console.WriteLine();
             Console.WriteLine("=== PASSED=" + passed + " FAILURES=" + failures +
                               " PUSHES=" + pushCount);
+            List<string> fails;
+            lock (failLock) fails = new List<string>(failLog);
+            if (fails.Count > 0)
+            {
+                Console.WriteLine();
+                Console.WriteLine("--- failed assertions (" + fails.Count + ") ---");
+                foreach (string f in fails) Console.WriteLine("  " + f);
+            }
         }
         Environment.Exit(failures == 0 ? 0 : 1);
     }
@@ -167,17 +189,31 @@ public class SimClient
               "character_pick accepted");
 
         // ---- drain world-entry push burst ---------------------------------
+        // Adaptive: wait for the spawn burst (503/504/540/510) plus a short
+        // quiet period instead of a fixed 4 s sleep. Falls back to the full
+        // 4 s when a required push never arrives, so failures stay visible.
         Console.WriteLine("  -- draining server pushes (up to 4s) --");
         DateTime burstEnd = DateTime.UtcNow.AddSeconds(4);
+        DateTime quietAt = burstEnd;
+        long lastPushCount = -1;
         while (DateTime.UtcNow < burstEnd)
         {
             try { NL.ProcessNet(); }
             catch (Exception e)
             {
-                PushNote("decode-exception " + e.GetType().Name + ": " + e.Message);
-                failures++;
+                string msg = "decode-exception " + e.GetType().Name + ": " + e.Message;
+                PushNote(msg);
+                FailNote(msg);
             }
-            Thread.Sleep(20);
+            long c;
+            lock (pushLock) c = pushLog.Count;
+            if (c != lastPushCount)
+            {
+                lastPushCount = c;
+                quietAt = DateTime.UtcNow.AddMilliseconds(300);
+            }
+            if (all_required_pushes_seen() && DateTime.UtcNow >= quietAt) break;
+            Thread.Sleep(5);
         }
         Console.WriteLine("  -- pushes decoded by original client code --");
         lock (pushLock)
@@ -310,16 +346,26 @@ public class SimClient
             SendFB<Protocol.download_finish>(dl);
             Check(true, "download_finish sent (one-shot reward claimed)");
 
+            // Let the server process the fire-and-forget frames and any pushes
+            // settle: adaptive (short quiet period, min 0.12 s, max 2 s).
             DateTime until = DateTime.UtcNow.AddSeconds(2);
+            DateTime minUntil = DateTime.UtcNow.AddMilliseconds(120);
+            DateTime quietAt = minUntil;
+            long lastCount = -1;
             while (DateTime.UtcNow < until)
             {
                 try { NL.ProcessNet(); }
                 catch (Exception e)
                 {
-                    PushNote("decode-exception(play) " + e.GetType().Name + ": " + e.Message);
-                    failures++;
+                    string msg = "decode-exception(play) " + e.GetType().Name + ": " + e.Message;
+                    PushNote(msg);
+                    FailNote(msg);
                 }
-                Thread.Sleep(20);
+                long c;
+                lock (pushLock) c = pushLog.Count;
+                if (c != lastCount) { lastCount = c; quietAt = DateTime.UtcNow.AddMilliseconds(120); }
+                if (DateTime.UtcNow >= minUntil && DateTime.UtcNow >= quietAt) break;
+                Thread.Sleep(5);
             }
 
             var rspList2 = (SprotoType.character_list.response)
@@ -330,9 +376,8 @@ public class SimClient
         }
         catch (Exception e)
         {
-            Console.WriteLine("  [FAIL] play-requests exception: " + e.GetType().Name +
-                              ": " + e.Message);
-            failures++;
+            Check(false, "play-requests exception: " + e.GetType().Name +
+                  ": " + e.Message);
         }
     }
 
@@ -368,6 +413,16 @@ public class SimClient
             Console.WriteLine("[TX] " + BitConverter.ToString(b).Replace("-", ""));
         Check(after.Count == 3,
               "captured 3 gameplay TX frames (got " + after.Count + ")");
+    }
+
+    // True once all critical world-entry pushes have been decoded (no side
+    // effects — used by the adaptive drain loop).
+    static bool all_required_pushes_seen()
+    {
+        string log;
+        lock (pushLock) log = string.Join("\n", pushLog);
+        return log.Contains("tag=503") && log.Contains("tag=504") &&
+               log.Contains("tag=540") && log.Contains("tag=510");
     }
 
     // The world-entry burst must include the spawn + map handoff pushes; those
@@ -414,7 +469,7 @@ public class SimClient
                 TimeSpan rem = deadline - DateTime.UtcNow;
                 if (rem.TotalMilliseconds > 0)
                     Monitor.Wait(gate, TimeSpan.FromMilliseconds(
-                        Math.Min(25, rem.TotalMilliseconds)));
+                        Math.Min(5, rem.TotalMilliseconds)));
             }
         }
         Console.WriteLine("  [rsp] tag=" + tag + " decoded=" + result.GetType().Name);
@@ -555,7 +610,23 @@ public class SimClient
     internal static void Check(bool cond, string what)
     {
         if (cond) { Console.WriteLine("  [PASS] " + what); passed++; }
-        else { Console.WriteLine("  [FAIL] " + what); failures++; }
+        else
+        {
+            Console.WriteLine("  [FAIL] " + what);
+            FailNote(what);
+        }
+    }
+
+    // Record a failure without printing a [FAIL] line (for sites that already
+    // logged the problem, e.g. a decode exception captured in the push log).
+    internal static void FailNote(string what)
+    {
+        failures++;
+        lock (failLock)
+        {
+            string ctx = currentStep ?? "";
+            failLog.Add((ctx.Length > 0 ? "[" + ctx + "] " : "") + what);
+        }
     }
 
     internal static object Field(object o, string name)

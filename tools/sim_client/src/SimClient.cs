@@ -496,9 +496,33 @@ public class SimClient
         return 0;
     }
 
-    static string DumpFields(object o)
+    internal static string DumpFields(object o)
     {
+        if (o == null) return "null";
+        if (IsScalar(o)) return Convert.ToString(o, System.Globalization.CultureInfo.InvariantCulture);
         var parts = new List<string>();
+        if (o is IDictionary dm)
+        {
+            int i = 0;
+            foreach (System.Collections.DictionaryEntry e in dm)
+            {
+                if (i++ >= 24) break;
+                parts.Add(e.Key + "=" + ScalarOrSummary(e.Value));
+            }
+            if (dm.Count > 24) parts.Add("...+" + (dm.Count - 24) + " more");
+            return "{" + string.Join(" ", parts) + "}";
+        }
+        if (o is IEnumerable en)
+        {
+            int i = 0;
+            foreach (object e in en)
+            {
+                if (i++ >= 24) break;
+                parts.Add(ScalarOrSummary(e));
+            }
+            if (i >= 24) parts.Add("...");
+            return "[" + string.Join(" ", parts) + "]";
+        }
         foreach (var p in o.GetType().GetProperties(
                      BindingFlags.Public | BindingFlags.Instance))
         {
@@ -507,17 +531,25 @@ public class SimClient
             try { v = p.GetValue(o, null); }
             catch (Exception) { continue; }
             if (v == null) continue;
-            if (v is string || v is long || v is int || v is float ||
-                v is bool || v is double)
-                parts.Add(p.Name + "=" + v);
-            else if (v is IDictionary)
-                parts.Add(p.Name + "=<dict " + ((IDictionary)v).Count + ">");
-            else if (v is IEnumerable)
-                parts.Add(p.Name + "=<list>");
-            else
-                parts.Add(p.Name + "=<" + v.GetType().Name + ">");
+            parts.Add(p.Name + "=" + ScalarOrSummary(v));
         }
         return "{" + string.Join(" ", parts) + "}";
+    }
+
+    static bool IsScalar(object o)
+    {
+        return o is string || o is long || o is int || o is short || o is byte ||
+               o is bool || o is float || o is double || o is char || o is decimal;
+    }
+
+    static string ScalarOrSummary(object v)
+    {
+        if (v == null) return "null";
+        if (v is string) return "\"" + v + "\"";
+        if (IsScalar(v)) return Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture);
+        if (v is IDictionary) return "<dict " + ((IDictionary)v).Count + ">";
+        if (v is IEnumerable) return "<list>";
+        return "<" + v.GetType().Name + ">";
     }
 
     internal static void Check(bool cond, string what)

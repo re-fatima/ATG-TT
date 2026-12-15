@@ -37,12 +37,24 @@ so the facade never shadows the modern BCL for the driver.
 
 ## Build & run
 
-    bash tools/sim_client/build.sh          # requires mono + mcs (mono-complete)
+The build needs the ORIGINAL Managed assemblies, which live in the ATG-PS
+checkout (not in this repo). Point `MAN` at them once to build, then run:
+
+    MAN=/path/to/ATG-PS/research/extracted/assets/bin/Data/Managed \
+        bash tools/sim_client/build.sh      # requires mono + mcs (mono-complete)
     python3 tools/sim_client/run_sim_client.py --scenario play
+
+`run_sim_client.py` reuses the built `bin/SimClient.exe` when present; if it is
+missing it tries to rebuild and fails with explicit `MAN=…` instructions when
+the assemblies are not available (it never destroys a working build).
 
 `run_sim_client.py` starts a fresh server (`ATG_FRESH_DB=1`) on an ephemeral
 port, runs the Mono client, and asserts the summary line; nonzero exit on any
-`[FAIL]` or decoder crash.
+`[FAIL]` or decoder crash. The harness pins `ATG_START_LEVEL=80` (the world the
+scenario files were authored against) and switches off the gate→game handoff;
+a scenario file may override any server variable with a top-level
+`{"env": {"ATG_*": "…"}}` block. Server startup is verified with a
+bind-race retry before the client is launched.
 
 Scenarios (`mono SimClient.exe <host> <port> [timeout] [scenario]`):
 
@@ -66,22 +78,53 @@ Scenarios (`mono SimClient.exe <host> <port> [timeout] [scenario]`):
 original client code, so testing a feature the agent implements on the server
 requires only a small JSON file — no C#. Steps are run with the client's own
 `SprotoType.*` request classes, `NetSender`, `Protocol GenResponse/GenRequest`
-decoders and the `NetLogic` pump. A step can:
+decoders and the `NetLogic` pump. Step types:
 
-- send an RPC with `"request"` fields (nested objects like `character`/`pos`,
-  `$var` substitution, `$now` timestamps, list fields)
-- `"expect"` values on the decoded response (or `"mode":"fb"` for
-  fire-and-forget where the server never replies)
-- `"save"` response fields to variables for later steps
-- `"wait_pushes"` until specific server pushes arrive and assert/`save` fields
-  on them (e.g. `enter_map.mapInfoId == 11`)
+| step | meaning |
+|------|---------|
+| `{"rpc": <name>, "request": {…}, "expect": {…}, "save": [{…}]}` | send an RPC; optionally assert/`save` fields of the decoded response |
+| `{"rpc": <name>, "mode": "fb", "request": {…}}` | fire-and-forget (server never replies); **no** `expect`/`save` allowed (a FAIL is emitted instead of silently skipping, because the client has no response class to decode) |
+| `{"rpc": <name>, "mode": "sync"/"req"/…, "request": {…}}` | accepted as legacy "await a reply" spellings (same as `"wait"` when the protocol declares a response class) |
+| `{"pump": <sec>}` | let `NetLogic` process for a while |
+| `{"drain": true}` | drop every buffered push without asserting (reset before a burst) |
+`wait_pushes` matches consume-on-match: every `see` entry claims exactly one
+buffered push (removed afterwards), so the same push never satisfies a repeated
+tag listed twice, nor a later step. Pushes a step did not claim stay buffered,
+which is how a burst emitted for one command (e.g. the `update_item` frames of
+an equip) is consumed one-per-step across consecutive `wait_pushes` steps; use
+a `{"drain":true}` step to discard a burst you don't want (e.g. the world-entry
+burst pumped while waiting on `character_pick`).
+
+`"request"`/`"expect"` values support nested objects (`character`/`pos`), lists,
+`$var` substitution, `$var+<int>` / `$var-<int>` numeric offsets, and `$now`
+timestamps. `"save"` paths walk object properties and dictionary keys
+(`"character.id"`). Every decoded response and matched push is dumped so the
+actual server payload sits right next to the assertion.
+
+Failures are never silently swallowed:
+
+- a push claimed by a `wait_pushes` step is removed, so the same push can't
+  satisfy two `see` entries or a later step; `{"drain":true}` discards an
+  unwanted burst (e.g. world-entry) instead of leaving it to satisfy a later
+  step. List a repeated tag once per occurrence — each matches its own push.
+- "field not found", "field is null", "wrong value", and "push not seen" are
+  reported distinctly; a frame that decodes to null and a push that never
+  arrived are different messages
+- a decode exception inside an RPC wait or a `wait_pushes` loop counts as a
+  FAIL and dumps the exception, instead of silently timing out
+- numeric equality works across numeric types and numeric-looking strings (the
+  client decodes `mapInfoId` as a string); when the types differ a `[note]`
+  line is emitted. Non-numeric strings never match numbers.
+- `find type` scans are resilient to assemblies whose types can't all load
+  under the patched `System` facade, so reflection never crashes a step.
 
 Examples: `scenarios/login_and_spawn.json` (full login + create + pick +
 world-entry burst, asserts enter_map/mapInfoId==11 and line_index==0) and
 `scenarios/play.json` (adds fire-and-forget unlock_function_complete/move/
-chat/download_finish). Run: `run_sim_client.py --scenario-file <file.json>`.
-The embedded JSON parser is dependency-free so the SAME file also runs inside
-Unity batchmode.
+chat/download_finish). After the last step the runner prints a full transcript
+of every push the server made, decoded by the real client. Run:
+`run_sim_client.py --scenario-file <file.json>`. The embedded JSON parser is
+dependency-free so the SAME file also runs inside Unity batchmode.
 
 ## Tests
 

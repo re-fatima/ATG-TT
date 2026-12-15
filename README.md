@@ -126,10 +126,10 @@ Supported step keys:
 | --- | --- |
 | `rpc` | protocol name, e.g. `move`, `character_pick`, `equip_item` — resolved against the client's own `Protocol+<name>` / `SprotoType.<name>.request` types |
 | `request` | object of fields; nested `{…}` build nested sproto objects, `[…]` build lists, `"$var"` substitutes a saved value, `"$now"` = Unix time |
-| `expect` | object of `path → value` asserted on the decoded response |
-| `save` | `[{"path": "…", "var": "…"}]` capture response/push fields (e.g. `character.id`) for later steps |
-| `mode` | `"fb"` = fire-and-forget (type-only frame, like the real client for chat/move/etc.) |
-| `wait_pushes` | seconds to pump; `"see": [{"tag": "…", "expect"/"save": …}]` waits for and asserts server pushes (e.g. `enter_map` after `character_pick`) |
+| `expect` | object of `path → value` asserted on the decoded response/push. Nested `{…}`/`[…]` values are compared field-by-field (dictionary keys, list indices). A missing path (`no such field`), a `null`, and a wrong value are reported distinctly, and every response/push is dumped to the console so the **actual** server payload is visible next to each assertion. Value equality is numeric (int/long/float and numeric-looking strings the client decodes, e.g. `mapInfoId`); when the types differ a `note:` line is printed. Non-numeric strings never match numbers. |
+| `save` | `[{"path": "…", "var": "…"}]` capture response/push fields (e.g. `character.id`) for later steps. Fails loudly if the path is missing or null. |
+| `mode` | `"fb"` = fire-and-forget (type-only frame, like the real client for chat/move/etc.). A fire-and-forget step **cannot** carry `expect`/`save` — there is no response to assert against; the runner fails with a clear, actionable message instead of silently skipping (and `"sync"`/`"req"` are accepted as legacy "await a reply" spellings). |
+| `wait_pushes` | seconds to pump; `"see": [{"tag": "…", "expect"/"save": …}]` waits for and asserts server pushes (e.g. `enter_map` after `character_pick`). Matching is **consume-on-match**: each `see` entry claims one buffered push which is then removed, so the same push can't satisfy a repeated tag nor a later step; pushes a step didn't claim stay buffered, which lets a burst from one command be consumed one-per-step across consecutive `wait_pushes` steps. Use `{"drain":true}` to discard an unwanted burst (e.g. world-entry). A typo'd push name and a frame that could not be decoded into an object are both reported explicitly. |
 
 Concrete examples: [`tools/sim_client/scenarios/login_and_spawn.json`](tools/sim_client/scenarios/login_and_spawn.json)
 (full login → create → pick → world-entry burst, asserting `enter_map.mapInfoId == 11`)
